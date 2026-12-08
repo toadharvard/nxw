@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""nxw: unified Nintendo Switch CLI (Wi-Fi sys-autopilot + native USB MTP).
+
+All commands print JSON to stdout (except cat/tail which output raw bytes).
+Errors go to stderr with non-zero exit codes.
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TIMEOUT = float(os.environ.get("NXW_TIMEOUT", "600"))
+CONFIG_HOST_FILE = os.path.expanduser("~/.config/nxw/host")
+
+
+def resolve_host():
+    env_host = os.environ.get("NXW_HOST", "").strip()
+    if env_host:
+        return env_host
+    if os.path.isfile(CONFIG_HOST_FILE):
+        with open(CONFIG_HOST_FILE, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+            if val:
+                return val
+    return ""
+
+
+def resolve_mtp_bin():
+    env_bin = os.environ.get("NXW_MTP_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    candidates = [
+        os.path.join(script_dir, "..", "libexec", "nxw-mtp"),
+        os.path.join(script_dir, "..", "build", "nxw-mtp"),
+        os.path.join(script_dir, "nxw-mtp"),
+    ]
+    for c in candidates:
+        p = os.path.normpath(c)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    found = shutil.which("nxw-mtp")
+    if found:
+        return found
+    return candidates[0]
+
+
+HOST = resolve_host()
+MTP_BIN = resolve_mtp_bin()
+
+
+def jout(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def fail(msg, code=1):
+    sys.stderr.write(f"nxw: {msg}\n")
+    sys.exit(code)
+
+
+def require_host():
+    if not HOST:
+        fail("Wi-Fi host not set (set NXW_HOST or write host:port to ~/.config/nxw/host)", 2)
+    return f"http://{HOST}"
+
+
+def http_req(method, path, query=None, body=None, content_type=None, timeout=TIMEOUT):
+    base = require_host()
+    url = base + path + (f"?{urllib.parse.urlencode(query)}" if query else "")
+    headers = {}
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def wifi_status(timeout=1.5):
+    if not HOST:
+        return None
+    try:
+        return json.loads(http_req("GET", "/status", timeout=timeout))
+    except Exception:
+        return None
+
+
+def mtp_run(args, storage=None, raw=False):
+    cmd = [MTP_BIN] + (["-s", storage] if storage else []) + args
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        fail(f"nxw-mtp binary not found at {MTP_BIN}", 127)
+    if p.returncode != 0:
+        err = p.stderr.decode("utf-8", "replace").strip() or f"mtp exit {p.returncode}"
+        fail(err, p.returncode)
+    return p.stdout if raw else json.loads(p.stdout)
+
+
+def pick_transport(forced):
+    if forced in ("wifi", "mtp"):
+        return forced
+    return "wifi" if wifi_status() is not None else "mtp"
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def main():
+    args = sys.argv[1:]
+    transport = os.environ.get("NXW_TRANSPORT", "auto")
+    storage = os.environ.get("NXW_STORAGE") or None
+
+    while args:
+        if args[0] in ("-m", "--mtp"):
+            transport = "mtp"; args = args[1:]
+        elif args[0] in ("-w", "--wifi"):
+            transport = "wifi"; args = args[1:]
+        elif args[0] in ("-s", "--storage") and len(args) > 1:
+            storage = args[1]; args = args[2:]
+        else:
+            break
+
+    if not args:
+        fail(
+            "usage: nxw [-w|-m] [-s STORAGE] "
+            "status|ls|cat|tail|get|put|rm|mkdir|hash|shot|tap|hold|release|stick|attach|detach|kill|reboot",
+            64,
+        )
+
+    cmd, rest = args[0], args[1:]
+
+    if cmd == "status":
+        w = wifi_status() if transport != "mtp" else None
+        m = None
+        if transport != "wifi" and os.path.isfile(MTP_BIN):
+            p = subprocess.run([MTP_BIN, "status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if p.returncode == 0:
+                m = json.loads(p.stdout)
+        jout({"wifi": w, "mtp": m})
+        sys.exit(0 if (w or m) else 2)
+
+    if cmd == "ls":
+        remote = rest[0] if rest else "/"
+        if pick_transport(transport) == "mtp":
+            jout(mtp_run(["ls", remote], storage))
+        else:
+            data = json.loads(http_req("GET", "/files", {"path": remote}))
+            entries = [
+                {
+                    "name": e["name"],
+                    "type": "dir" if e["type"].startswith("d") else "file",
+                    "size": e.get("size", 0),
+                }
+                for e in data.get("entries", [])
+            ]
+            jout(entries)
+
+    elif cmd == "cat":
+        remote = rest[0]
+        if pick_transport(transport) == "mtp":
+            sys.stdout.buffer.write(mtp_run(["cat", remote], storage, raw=True))
+        else:
+            sys.stdout.buffer.write(http_req("GET", "/files", {"path": remote}))
+
+    elif cmd == "tail":
+        remote = rest[0]
+        n = int(rest[1]) if len(rest) > 1 else 8192
+        if pick_transport(transport) == "mtp":
+            data = mtp_run(["cat", remote], storage, raw=True)
+            sys.stdout.buffer.write(data[-n:] if n > 0 else b"")
+        else:
+            sys.stdout.buffer.write(http_req("GET", "/files", {"path": remote, "offset": f"-{n}"}))
+
+    elif cmd == "get":
+        remote = rest[0]
+        local = rest[1] if len(rest) > 1 else os.path.basename(remote.rstrip("/"))
+        if pick_transport(transport) == "mtp":
+            jout(mtp_run(["get", remote, local], storage))
+        else:
+            data = http_req("GET", "/files", {"path": remote})
+            with open(local, "wb") as f:
+                f.write(data)
+            jout({"ok": True, "transport": "wifi", "remote": remote, "local": local, "size": len(data)})
+
+    elif cmd == "put":
+        remote, local = rest[0], rest[1]
+        if pick_transport(transport) == "mtp":
+            jout(mtp_run(["put", remote, local], storage))
+        else:
+            with open(local, "rb") as f:
+                data = f.read()
+            http_req("PUT", "/files", {"path": remote}, body=data)
+            r_hash = json.loads(http_req("GET", "/files/hash", {"path": remote}))["hash"]
+            l_hash = sha256_file(local)
+            if r_hash.lower() != l_hash.lower():
+                fail(f"sha256 mismatch: remote={r_hash} local={l_hash}", 5)
+            jout({"ok": True, "transport": "wifi", "remote": remote, "local": local, "size": len(data), "sha256": l_hash})
+
+    elif cmd == "rm":
+        remote = rest[0]
+        if pick_transport(transport) == "mtp":
+            jout(mtp_run(["rm", remote], storage))
+        else:
+            http_req("DELETE", "/files", {"path": remote})
+            jout({"ok": True, "transport": "wifi", "remote": remote})
+
+    elif cmd == "mkdir":
+        jout(mtp_run(["mkdir", rest[0]], storage))
+
+    elif cmd == "hash":
+        remote = rest[0]
+        h = json.loads(http_req("GET", "/files/hash", {"path": remote}))["hash"]
+        jout({"remote": remote, "sha256": h})
+
+    elif cmd == "shot":
+        local = rest[0] if rest else "/tmp/switch.jpg"
+        data = http_req("GET", "/screenshot")
+        with open(local, "wb") as f:
+            f.write(data)
+        jout({"ok": True, "local": local, "size": len(data)})
+
+    elif cmd == "tap":
+        ms = int(os.environ.get("NXW_MS", "350"))
+        body = json.dumps({"buttons": rest, "durationMs": ms}).encode()
+        sys.stdout.buffer.write(http_req("POST", "/input/tap", body=body, content_type="application/json") + b"\n")
+
+    elif cmd in ("hold", "release"):
+        body = json.dumps({"buttons": rest}).encode()
+        sys.stdout.buffer.write(http_req("POST", f"/input/{cmd}", body=body, content_type="application/json") + b"\n")
+
+    elif cmd == "stick":
+        body = json.dumps({
+            "side": rest[3] if len(rest) > 3 else "left",
+            "x": float(rest[0]),
+            "y": float(rest[1]),
+            "durationMs": int(rest[2]),
+        }).encode()
+        sys.stdout.buffer.write(http_req("POST", "/input/stick", body=body, content_type="application/json") + b"\n")
+
+    elif cmd in ("attach", "detach"):
+        sys.stdout.buffer.write(http_req("POST", f"/controller/{cmd}") + b"\n")
+
+    elif cmd == "kill":
+        sys.stdout.buffer.write(http_req("POST", "/apps/terminate") + b"\n")
+
+    elif cmd == "reboot":
+        sys.stdout.buffer.write(http_req("POST", "/power/restart") + b"\n")
+
+    else:
+        fail(f"unknown command: {cmd}", 64)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except urllib.error.HTTPError as e:
+        fail(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace').strip()}")
+    except Exception as e:
+        fail(str(e))
